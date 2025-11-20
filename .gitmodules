@@ -4,3 +4,6 @@
 [submodule "src/dependencies/ros_tcp_endpoint"]
 	path = src/dependencies/ros_tcp_endpoint
 	url = https://github.com/Unity-Technologies/ROS-TCP-Endpoint
+[submodule "src/external/stomp_ros"]
+	path = src/external/stomp_ros
+	url = https://github.com/ros-industrial/stomp_ros.git
