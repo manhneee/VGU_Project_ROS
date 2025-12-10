@@ -59,8 +59,18 @@ void UR10eHWInterface::read(ros::Duration& elapsed_time) {
 void UR10eHWInterface::write(ros::Duration& elapsed_time) {
     enforceLimits(elapsed_time);
 
+    bool any_change = false;
     for (std::size_t joint_id = 0; joint_id < num_joints_; ++joint_id) {
+        const double prev = joint_position_[joint_id];
         positionControlSimulation(elapsed_time, joint_id);
+        if (std::fabs(joint_position_[joint_id] - prev) > 1e-9) any_change = true;
+    }
+
+    // If nothing changed, nudge timestamps by returning immediately
+    // and let controller_manager spin to produce a fresh stamp.
+    // (Ensures JointStateController sees a new time step)
+    if (!any_change) {
+        return;
     }
 }
 

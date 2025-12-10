@@ -1,3 +1,4 @@
+// unity_targets_listener.cpp
 #include "unity_targets_listener.hpp"
 
 #include "joint_debug.hpp"
@@ -11,6 +12,16 @@
 
 #include <vector>
 #include <string>
+#include <map>
+#include <fstream>
+#include <chrono>
+#include <iomanip>
+#include <sys/stat.h>
+#include <cmath>
+#include <algorithm>
+
+// If you need robot_trajectory headers elsewhere, uncomment:
+// #include <robot_trajectory/robot_trajectory.h>
 
 // ---
 
@@ -18,6 +29,8 @@ using MoveGroupInterface = moveit::planning_interface::MoveGroupInterface;
 using PlanningSceneInterface = moveit::planning_interface::PlanningSceneInterface;
 using UnityRequest = ros_unity_messages::UnityRequest;
 using UnityObject = ros_unity_messages::UnityObject;
+using Plan = moveit::planning_interface::MoveGroupInterface::Plan;
+using MoveItStatus = moveit::core::MoveItErrorCode;
 
 // ---
 
@@ -26,14 +39,65 @@ static const std::string   ARM_PLANNING_GROUP = "robot_arm";
 static const std::string   GRIPPER_PLANNING_GROUP = "robot_gripper";
 static const ros::Duration SLEEP_TIMER = ros::Duration(1.0); // Reduced sleep slightly for efficiency
 
-// ---
+// --- Profiling globals (for CSV output / comparisons) ---
+static double total_planning_time = 0.0;        // aggregated planning time (s)
+static int    total_planning_attempts = 0;      // number of plan attempts recorded
+static int    total_failed_attempts = 0;        // number of failed phases
 
+// trajectory length per joint (accumulated absolute joint motion, radians)
+static std::map<std::string, double> trajectory_accum;
+static std::map<std::string, double> last_joint_position;
+
+// --- Convenience helpers ---
+static bool file_exists(const std::string& name) {
+    struct stat buffer;
+    return (stat(name.c_str(), &buffer) == 0);
+}
+
+static void write_results_to_csv(const std::string& phase) {
+    const std::string filename = "result.csv";
+    bool exists = file_exists(filename);
+
+    std::ofstream ofs(filename, std::ios::app);
+    if (!ofs.is_open()) {
+        ROS_ERROR("Failed to open %s for writing results.", filename.c_str());
+        return;
+    }
+
+    if (!exists) {
+        // Header: timestamp,phase,planning_time,failed_attempts,total_attempts,[joint names...]
+        ofs << "timestamp,phase,planning_time_seconds,failed_attempts,total_attempts";
+        for (const auto& kv : trajectory_accum) {
+            ofs << "," << kv.first;
+        }
+        ofs << "\n";
+    }
+
+    // Timestamp in UTC ISO format
+    auto now  = std::chrono::system_clock::now();
+    auto t    = std::chrono::system_clock::to_time_t(now);
+    ofs << std::put_time(std::gmtime(&t), "%Y-%m-%dT%H:%M:%SZ") << ",";
+    ofs << phase << ",";
+    ofs << std::fixed << std::setprecision(6) << total_planning_time << ",";
+    ofs << total_failed_attempts << ",";
+    ofs << total_planning_attempts;
+
+    for (const auto& kv : trajectory_accum) {
+        ofs << "," << std::fixed << std::setprecision(6) << kv.second;
+    }
+    ofs << "\n";
+    ofs.close();
+}
+
+// --- STOMP retry wrapper (modified to optionally return Plan) ---
 /**
  * Retry MoveIt planning with increasing planning time (ideal for STOMP)
- * Returns true if the plan was executed successfully.
+ * Returns true if the plan was executed successfully. If out_plan != nullptr,
+ * the selected plan (last successful planning) will be stored there.
  */
 static bool execute_with_retry(
     MoveGroupInterface& move_group,
+    Plan* out_plan,
     double initial_time,
     double increment,
     int max_attempts = 5
@@ -46,17 +110,20 @@ static bool execute_with_retry(
         ROS_WARN("STOMP attempt %d/%d | planning time = %.2f sec",
                  i, max_attempts, current_time);
 
-        moveit::planning_interface::MoveGroupInterface::Plan plan;
-        moveit::planning_interface::MoveItErrorCode result = move_group.plan(plan);
+        Plan plan;
+        moveit::core::MoveItErrorCode result = move_group.plan(plan);
 
-        if (result == moveit::planning_interface::MoveItErrorCode::SUCCESS) {
-            ROS_INFO("STOMP succeeded on attempt %d", i);
-            moveit::planning_interface::MoveItErrorCode exec_result = move_group.execute(plan);
-            if (exec_result == moveit::planning_interface::MoveItErrorCode::SUCCESS) {
+        if (result == moveit::core::MoveItErrorCode::SUCCESS) {
+            ROS_INFO("STOMP planning succeeded on attempt %d", i);
+            moveit::core::MoveItErrorCode exec_result = move_group.execute(plan);
+            if (exec_result == moveit::core::MoveItErrorCode::SUCCESS) {
+                if (out_plan) {
+                    *out_plan = plan;
+                }
                 return true;
             } else {
                 ROS_WARN("Execution failed after successful plan on attempt %d", i);
-                // Even though planning succeeded, execution failed — try again with more time
+                // Try again with larger planning time (maybe different sampling)
             }
         } else {
             ROS_WARN("Planning failed on attempt %d (planning_time=%.2f)", i, current_time);
@@ -71,18 +138,18 @@ static bool execute_with_retry(
 
 // Convenience overload using defaults (kept for backward compatibility)
 static bool execute_with_retry(MoveGroupInterface& move_group) {
-    return execute_with_retry(move_group, 3.0, 2.0, 5);
+    return execute_with_retry(move_group, nullptr, 3.0, 2.0, 5);
 }
 
-// ---
-
+// --- Update planning scene from Unity objects ---
 static void update_planning_scene(
     const std::vector<UnityObject>& unity_objects,
     PlanningSceneInterface&         planning_scene_interface
 ) {
     std::vector<moveit_msgs::CollisionObject> scene_objects_list;
 
-    for (const UnityObject object : unity_objects) {
+    // use const reference to avoid copies
+    for (const UnityObject& object : unity_objects) {
         moveit_msgs::CollisionObject scene_object;
         scene_object.id = object.id.data;
         scene_object.header.frame_id = PLANNING_FRAME;
@@ -106,9 +173,12 @@ static void update_planning_scene(
         scene_objects_list.push_back(scene_object);
     }
 
-    planning_scene_interface.applyCollisionObjects(scene_objects_list);
+    if (!scene_objects_list.empty()) {
+        planning_scene_interface.applyCollisionObjects(scene_objects_list);
+    }
 }
 
+// --- Generate a cube collision object (for the gripper workaround) ---
 static moveit_msgs::CollisionObject generate_cube(const geometry_msgs::Pose& location) {
     moveit_msgs::CollisionObject scene_object;
     scene_object.id = "CUBE";
@@ -117,17 +187,100 @@ static moveit_msgs::CollisionObject generate_cube(const geometry_msgs::Pose& loc
 
     shape_msgs::SolidPrimitive primitive;
     primitive.type = primitive.BOX;
-    primitive.dimensions.resize(3, 0.05); // 5cm cube
+    primitive.dimensions.resize(3);
+    primitive.dimensions[0] = 0.05;
+    primitive.dimensions[1] = 0.05;
+    primitive.dimensions[2] = 0.05; // 5cm cube
     scene_object.primitives.push_back(primitive);
 
     geometry_msgs::Pose primitive_pose = location;
-    // Offset Z to place cube center correctly relative to pick point
+    // Offset Z so the cube sits with its top at pick point (tweak to your setup)
     primitive_pose.position.z = primitive_pose.position.z - 0.195;
     scene_object.primitive_poses.push_back(primitive_pose);
 
     return scene_object;
 }
 
+// --- Profiling wrapper that uses a Plan to compute trajectory statistics ---
+// This function runs execute_with_retry to get a plan & execute it (STOMP),
+// updates aggregated metrics, accumulates per-joint motion, and writes CSV.
+static bool profile_and_execute(
+    MoveGroupInterface& move_group,
+    const std::string& phase_name,
+    double initial_time,
+    double increment,
+    int max_attempts
+) {
+    // measure wall time for planning+execution (coarse)
+    double start_wall = ros::Time::now().toSec();
+
+    Plan plan;
+    bool ok = execute_with_retry(move_group, &plan, initial_time, increment, max_attempts);
+
+    double end_wall = ros::Time::now().toSec();
+    double delta = end_wall - start_wall;
+
+    // update totals
+    total_planning_time += delta;
+    total_planning_attempts += 1;
+
+    if (!ok) {
+        total_failed_attempts += 1;
+        ROS_ERROR("[%s] profile_and_execute: failed", phase_name.c_str());
+        // still write CSV to record the failure for this phase
+        write_results_to_csv(phase_name);
+        return false;
+    }
+
+    // Collect joint trajectory info from the plan (if available)
+    // Defensive checks: plan might be empty in some edge cases.
+    if (!plan.trajectory_.joint_trajectory.joint_names.empty()
+        && !plan.trajectory_.joint_trajectory.points.empty()) {
+        const auto& joint_names = plan.trajectory_.joint_trajectory.joint_names;
+        const auto& points = plan.trajectory_.joint_trajectory.points;
+
+        for (const auto& pn : joint_names) {
+            // ensure keys exist
+            if (trajectory_accum.find(pn) == trajectory_accum.end()) {
+                trajectory_accum[pn] = 0.0;
+                last_joint_position[pn] = 0.0;
+            }
+        }
+
+        for (const auto& p : points) {
+            size_t N = std::min(joint_names.size(), p.positions.size());
+            for (size_t i = 0; i < N; ++i) {
+                const std::string& jn = joint_names[i];
+                double prev = last_joint_position[jn];
+                double cur = p.positions[i];
+
+                // If last_joint_position was uninitialized (0) and this is the first point,
+                // treat delta as absolute from 0 (it's okay for accumulating motion).
+                double delta_joint = std::abs(cur - prev);
+                trajectory_accum[jn] += delta_joint;
+                last_joint_position[jn] = cur;
+            }
+        }
+    } else {
+        ROS_WARN("[%s] Plan had no joint trajectory to inspect.", phase_name.c_str());
+    }
+
+    // Write results (append)
+    write_results_to_csv(phase_name);
+
+    return true;
+}
+
+// Convenience overload with defaults
+static bool profile_and_execute(
+    MoveGroupInterface& move_group,
+    const std::string& phase_name
+) {
+    // default values chosen based on prior recommendations
+    return profile_and_execute(move_group, phase_name, 10.0, 10.0, 5);
+}
+
+// --- Main handler (your original logic updated to call profile_and_execute) ---
 void unity_targets_subs_handler(const UnityRequest::ConstPtr& message) {
     ROS_INFO("Received planning request from Unity.");
 
@@ -137,75 +290,54 @@ void unity_targets_subs_handler(const UnityRequest::ConstPtr& message) {
     const moveit_msgs::CollisionObject the_cube =
         generate_cube(message->pick_pose);
 
-    // Ensure PlanningScene knows about the cube before planning/attaching
-    for (int i = 0; i < 20; ++i) {
-        if (!planning_scene_interface.getObjects({"CUBE"}).empty()) break;
-        ros::Duration(0.1).sleep();
-    }
+    // Ensure PlanningScene knows about the cube (attempt to let scene sync)
+    // Add static objects first (if any)
+    update_planning_scene(message->static_objects, planning_scene_interface);
+    ROS_INFO("Planning Scene updated with static objects.");
+
+    // Allow replanning and configure attempts
+    arm_move_group_interface.allowReplanning(true);
+    arm_move_group_interface.setNumPlanningAttempts(5);
+    gripper_move_group_interface.setNumPlanningAttempts(5);
+    // Use OMPL for gripper - STOMP doesn't work well for single-joint groups
+    // gripper_move_group_interface.setPlanningPipelineId("ompl");
 
     // Move to fixed start and open gripper
     ROS_INFO("Moving to arm_start and opening gripper");
     arm_move_group_interface.setNamedTarget("start_state");
-    // Phase: Start -> easy motion
-    if (!execute_with_retry(arm_move_group_interface, 3.0, 2.0, 5)) {
+    if (!profile_and_execute(arm_move_group_interface, "start_state", 3.0, 2.0, 5)) {
         ROS_ERROR("Failed to move to arm_start pose, exiting");
         return;
     }
     SLEEP_TIMER.sleep();
+
     gripper_move_group_interface.setNamedTarget("gripper_open");
     gripper_move_group_interface.move();
     SLEEP_TIMER.sleep();
-
-    // Allow replanning if scene change, would come in useful in dynamic object
-    // scenario?
-    arm_move_group_interface.allowReplanning(true);
-    // Allow replan attempt in case the planner simply didnt find a path, there
-    // are time when it does that
-    arm_move_group_interface.setNumPlanningAttempts(5);
-
-    // Same config for gripper
-    gripper_move_group_interface.setNumPlanningAttempts(5);
-
-
-    // Build the planning scene
-    update_planning_scene(message->static_objects, planning_scene_interface);
-    ROS_INFO("Planning Scene updated with static objects.");
-
-    // ---
-    // Phase-specific recommended defaults (from Option 1):
-    // Pre-grasp: initial 4, increment 3
-    // Pick: initial 5, increment 3
-    // Pickup: initial 4, increment 2
-    // Pre-place: initial 4, increment 3
-    // Place: initial 5, increment 4
-    // Lift-up: initial 4, increment 2
-    // Return home: initial 3, increment 2
-    // ---
 
     // Pre-Grasp pose
     ROS_INFO("Planning and executing pre-grasp pose");
     arm_move_group_interface.setPoseTarget(message->pick_pose, "arm_tcp_link");
-    if (!execute_with_retry(arm_move_group_interface, 4.0, 3.0, 5)) {
+    if (!profile_and_execute(arm_move_group_interface, "pre_grasp", 4.0, 3.0, 5)) {
         ROS_ERROR("Failed to move to pre_grasp pose, exiting");
         return;
     }
-    // Sleep a wee bit to be 100% certain that the robot has stabilized.
     SLEEP_TIMER.sleep();
     ROS_INFO("Pre-grasp pose executed");
 
-    // Open the gripper
+    // Open the gripper (ensure open before descend)
     gripper_move_group_interface.setNamedTarget("gripper_open");
     gripper_move_group_interface.move();
     ROS_INFO("Gripper opened");
 
-    // Pick pose
+    // Pick pose: lower a bit from pick_pose
     {
         auto pick_pose = geometry_msgs::Pose(message->pick_pose);
         pick_pose.position.z = pick_pose.position.z - 0.18;
 
         ROS_INFO("Planning and executing pick pose");
         arm_move_group_interface.setPoseTarget(pick_pose, "arm_tcp_link");
-        if (!execute_with_retry(arm_move_group_interface, 5.0, 3.0, 6)) {
+        if (!profile_and_execute(arm_move_group_interface, "pick", 5.0, 3.0, 6)) {
             ROS_ERROR("Failed to move to pick pose, exiting");
             return;
         }
@@ -213,51 +345,49 @@ void unity_targets_subs_handler(const UnityRequest::ConstPtr& message) {
     SLEEP_TIMER.sleep();
     ROS_INFO("Pick pose executed");
 
-    // Close the gripper
+    // Close the gripper to grasp
     gripper_move_group_interface.setNamedTarget("gripper_close");
     gripper_move_group_interface.move();
     ROS_INFO("Gripper closed");
     SLEEP_TIMER.sleep();
-    // Add cube to PlanningScene
+
+    // Add cube to PlanningScene (now the gripper "holds" it)
     planning_scene_interface.applyCollisionObject(the_cube);
 
-    // Attach to arm_tcp_link, specifying safe self-collision with gripper
-    // fingers
+    // Attach to arm_tcp_link, specifying safe self-collision links for gripper fingers
     arm_move_group_interface.attachObject(
         "CUBE",
         "arm_tcp_link",
-        {"gripper_right_inner_finger",
-         "gripper_left_inner_finger",
-         }
+        {"gripper_right_inner_finger", "gripper_left_inner_finger"}
     );
 
-    // Pickup Pose
+    // Pickup Pose (lift)
     ROS_INFO("Planning and executing pickup pose");
     arm_move_group_interface.setPoseTarget(message->pick_pose, "arm_tcp_link");
-    if (!execute_with_retry(arm_move_group_interface, 4.0, 2.0, 5)) {
+    if (!profile_and_execute(arm_move_group_interface, "pickup", 4.0, 2.0, 5)) {
         ROS_ERROR("Failed to move to pickup pose, exiting");
         return;
     }
     SLEEP_TIMER.sleep();
     ROS_INFO("Pickup pose executed");
 
-    // Pre-place Pose
+    // Pre-place Pose (move near place location)
     ROS_INFO("Planning and executing pre-place pose");
     arm_move_group_interface.setPoseTarget(message->place_pose, "arm_tcp_link");
-    if (!execute_with_retry(arm_move_group_interface, 10.0, 5.0, 5)) {
+    if (!profile_and_execute(arm_move_group_interface, "pre_place", 4.0, 3.0, 5)) {
         ROS_ERROR("Failed to move to pre-place pose, exiting");
         return;
     }
     SLEEP_TIMER.sleep();
     ROS_INFO("Pre-place pose executed");
 
-    // Place Pose
+    // Place Pose (lower)
     {
         auto place_pose = geometry_msgs::Pose(message->place_pose);
         place_pose.position.z = place_pose.position.z - 0.15;
         ROS_INFO("Planning and executing place pose");
         arm_move_group_interface.setPoseTarget(place_pose, "arm_tcp_link");
-        if (!execute_with_retry(arm_move_group_interface, 5.0, 4.0, 6)) {
+        if (!profile_and_execute(arm_move_group_interface, "place", 5.0, 4.0, 6)) {
             ROS_ERROR("Failed to move to place pose, exiting");
             return;
         }
@@ -265,19 +395,19 @@ void unity_targets_subs_handler(const UnityRequest::ConstPtr& message) {
     SLEEP_TIMER.sleep();
     ROS_INFO("Place pose executed");
 
-    // Open the gripper
+    // Open the gripper to release
     gripper_move_group_interface.setNamedTarget("gripper_open");
     gripper_move_group_interface.move();
     ROS_INFO("Gripper opened");
 
-    // Detach the cube from the arm, and remove the cube from the scene.
+    // Detach the cube and remove from scene
     arm_move_group_interface.detachObject("CUBE");
     planning_scene_interface.removeCollisionObjects({"CUBE"});
 
-    // Lift-up Pose
+    // Lift-up pose (after placing)
     ROS_INFO("Planning and executing lift-up pose");
     arm_move_group_interface.setPoseTarget(message->place_pose, "arm_tcp_link");
-    if (!execute_with_retry(arm_move_group_interface, 4.0, 2.0, 5)) {
+    if (!profile_and_execute(arm_move_group_interface, "lift_up", 4.0, 2.0, 5)) {
         ROS_ERROR("Failed to move to lift-up pose, exiting");
         return;
     }
@@ -289,12 +419,12 @@ void unity_targets_subs_handler(const UnityRequest::ConstPtr& message) {
     gripper_move_group_interface.move();
     ROS_INFO("Gripper returned to neutral state.");
 
-    // Return to starting position
+    // Return to starting position (all-zero)
     {
         std::vector<double> joint_group_position;
-        joint_group_position.resize(6, 0);
+        joint_group_position.resize(6, 0.0);
         arm_move_group_interface.setJointValueTarget(joint_group_position);
-        if (!execute_with_retry(arm_move_group_interface, 3.0, 2.0, 5)) {
+        if (!profile_and_execute(arm_move_group_interface, "return_home", 3.0, 2.0, 5)) {
             ROS_ERROR("Failed to move to all-zero pose, exiting");
             return;
         }

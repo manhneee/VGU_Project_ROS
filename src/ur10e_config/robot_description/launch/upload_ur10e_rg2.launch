@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- Optional kinematics params arg to remain compatible with includes that pass it -->
+  <arg name="kinematics_params" default=""/>
+
+  <!-- Upload custom URDF (UR10e + RG2, with arm_ joint prefix) -->
+  <param name="robot_description" textfile="$(find robot_description)/urdf/ur10e_rg2.urdf"/>
+</launch>

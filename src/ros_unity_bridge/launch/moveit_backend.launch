@@ -1,7 +1,9 @@
 <launch>  
     <arg name="use_rviz" default="true" />
+    <arg name="use_ursim" default="false" />
+    <arg name="robot_ip" default="127.0.0.1" />
 
-    <!-- Load MoveIt configuration (URDF, SRDF and other .yaml configuration files) to the param server -->
+    <!-- Load MoveIt configuration -->
     <include file="$(find robot_moveit)/launch/planning_context.launch">
       <arg name="load_robot_description" value="true"/>
     </include>
@@ -9,47 +11,64 @@
     <!-- Static TF Publisher -->
     <node pkg="tf2_ros" type="static_transform_publisher" name="static_transform_publisher" args="0 0 0 0 0 0 world arm_base_link"/>
 
-    <!-- Robot State Publisher -->
-    <node name="robot_state_publisher" pkg="robot_state_publisher" type="robot_state_publisher"/>
+    <!-- ========== URSim Mode ========== -->
+    <group if="$(arg use_ursim)">
+        <!-- Bridge TF frames -->
+        <node pkg="tf2_ros" type="static_transform_publisher" name="ursim_base_bridge" 
+              args="0 0 0 0 0 0 arm_base_link base"/>
+
+        <!-- Launch UR Robot Driver -->
+        <include file="$(find ur_robot_driver)/launch/ur10e_bringup.launch">
+            <arg name="robot_ip" value="$(arg robot_ip)"/>
+            <arg name="headless_mode" value="true"/>
+            <arg name="kinematics_config" value="$(find robot_description)/config/ursim_calibration.yaml"/>
+        </include>
+        
+        <!-- Remap URSim joint names to URDF joint names (adds arm_ prefix) -->
+        <node name="joint_state_remapper" pkg="ros_unity_bridge" type="joint_state_remapper.py" output="screen">
+            <param name="input_topic" value="/joint_states"/>
+            <param name="output_topic" value="/remapped_joint_states"/>
+        </node>
+        
+        <!-- Fake gripper hardware interface (provides GripperCommand action + joint states) -->
+        <node name="fake_gripper_hw_interface" pkg="ros_unity_bridge" type="fake_gripper_hw_interface.py" output="screen"/>
+    </group>
+
+    <!-- ========== Fake Hardware Mode ========== -->
+    <group unless="$(arg use_ursim)">
+        <node name="robot_state_publisher" pkg="robot_state_publisher" type="robot_state_publisher"/>
+    </group>
 
     <!-- Rviz -->
     <include file="$(find robot_moveit)/launch/moveit_rviz.launch" if="$(arg use_rviz)">
         <arg name="rviz_config" value="$(find robot_moveit)/launch/moveit.rviz"/>
     </include>
 
-    <!-- Launch the Move Group -->
-        <!-- Planning Pipelines -->
-        <group ns="move_group/planning_pipelines">
-            <include file="$(find robot_moveit)/launch/planning_pipeline.launch.xml">
-                <arg name="pipeline" value="stomp" />
-            </include>
-        </group>
-
-        <!-- Trajectory Executor -->
-        <include ns="move_group" file="$(find robot_moveit)/launch/trajectory_execution.launch.xml">
-            <arg name="moveit_controller_manager" value="simple"/>
+    <!-- Planning Pipelines -->
+    <group ns="move_group/planning_pipelines">
+        <!-- STOMP -->
+        <include file="$(find robot_moveit)/launch/planning_pipeline.launch.xml">
+            <arg name="pipeline" value="stomp" />
         </include>
+        <!-- OMPL (needed for gripper planning) -->
+        <include file="$(find robot_moveit)/launch/planning_pipeline.launch.xml">
+            <arg name="pipeline" value="ompl" />
+        </include>
+    </group>
 
-        <!-- Start fake hardware interface -->
-        <node name="ur10e_hardware_interface" pkg="fake_ur10e_control" type="fake_ur10e_control" output="screen" />
+    <!-- Trajectory Execution - Load controller manager -->
+    <include ns="move_group" file="$(find robot_moveit)/launch/trajectory_execution.launch.xml">
+        <arg name="moveit_controller_manager" value="ur" if="$(arg use_ursim)"/>
+        <arg name="moveit_controller_manager" value="simple" unless="$(arg use_ursim)"/>
+    </include>
 
-        <!-- Load controller managers -->
-        <include file="$(find robot_moveit)/launch/ros_controllers.launch" />
-
-        <!-- Start the move_group action server-->
-        <node name="move_group" pkg="moveit_ros_move_group" type="move_group" respawn="false" output="screen">
-            <param name="allow_trajectory_execution" value="true"/>
-            <param name="sense_for_plan/max_safe_path_cost" value="1"/>
-            <param name="default_planning_pipeline" value="stomp" />
-
-            <!-- do not copy dynamics information from /joint_states to internal robot monitoring
-                default to false, because almost nothing in move_group relies on this information -->
-            <param name="monitor_dynamics" value="false" />
-
-            <!-- Publish the planning scene of the physical robot so that rviz plugin can know actual robot -->
-            <param name="planning_scene_monitor/publish_planning_scene" value="true" />
-            <param name="planning_scene_monitor/publish_geometry_updates" value="true" />
-            <param name="planning_scene_monitor/publish_state_updates" value="true" />
-            <param name="planning_scene_monitor/publish_transforms_updates" value="true" />
-        </node>
+    <!-- Move Group -->
+    <node name="move_group" pkg="moveit_ros_move_group" type="move_group" respawn="false" output="screen">
+        <param name="allow_trajectory_execution" value="true"/>
+        <param name="default_planning_pipeline" value="stomp"/>
+        <param name="robot_description_planning/joint_limits/joint_state_age_tolerance" value="10.0"/>
+        
+        <!-- Use remapped joint states when in URSim mode -->
+        <remap from="joint_states" to="remapped_joint_states" if="$(arg use_ursim)"/>
+    </node>
 </launch>
